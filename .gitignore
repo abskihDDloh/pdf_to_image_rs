@@ -13,8 +13,34 @@ Cargo.lock
 # MSVC Windows builds of rustc generate these, which store debugging information
 *.pdb
 
-
 # Added by cargo
 
 /target
 
+# idea
+.idea/
+*.iml
+
+# Eclipse
+.metadata/
+.settings/
+.project
+.classpath
+
+# Visual studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# netbeans
+nbproject/*
+nbproject
+
+# vscode
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
