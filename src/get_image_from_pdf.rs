@@ -31,6 +31,7 @@ const PDF_STREAM_SIZE_LIMIT: usize = 10 * 1024 * 1024;
 /// * 20:PDFファイルのフルパス取得失敗。
 /// * 21:ディレクトリ作成失敗。
 /// * 22:PDFファイルオープン失敗。
+/// * 23:CPU情報取得失敗。
 ///
 pub fn get_images(pdf_file_path: &Path) -> u32 {
     let mut return_value: u32 = 0;
@@ -97,7 +98,14 @@ pub fn get_images(pdf_file_path: &Path) -> u32 {
     );
 
     //let pool = ThreadPool::new(1);
-    let pool = ThreadPool::new(get_sub_workers_limit(50.0));
+    let sub_workers_limit = match get_sub_workers_limit(50.0) {
+        Ok(limit) => limit,
+        Err(e) => {
+            error!("COULD NOT DETERMINE SUB WORKER LIMIT. ERR: {}", e);
+            return 23;
+        }
+    };
+    let pool = ThreadPool::new(sub_workers_limit);
     let image_hash_list: Arc<RwLock<HashSet<Arc<[u8]>>>> = Arc::new(RwLock::new(HashSet::new()));
     let mut page_counter: u64 = 0;
 

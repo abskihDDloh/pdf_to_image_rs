@@ -14,12 +14,12 @@ pub fn get_main_workers_limit() -> usize {
 }
 
 /// Returns the CPU usage as a percentage.
-fn get_cpu_usage() -> f32 {
+fn get_cpu_usage() -> Result<f32, sysinfo::Error> {
     let mut s =
-        System::new_with_specifics(RefreshKind::new().with_cpu(CpuRefreshKind::everything()));
+        System::new_with_specifics(RefreshKind::nothing().with_cpu(CpuRefreshKind::everything()))?;
     std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     s.refresh_cpu_usage();
-    s.global_cpu_usage()
+    Ok(s.global_cpu_usage())
 }
 
 /// Returns the maximum number of sub workers based on the number of CPU cores and boost percentage.
@@ -31,7 +31,7 @@ fn get_cpu_usage() -> f32 {
 /// # Returns
 ///
 /// The maximum number of sub workers.
-pub fn get_sub_workers_limit(boost_percentage: f32) -> usize {
+pub fn get_sub_workers_limit(boost_percentage: f32) -> Result<usize, sysinfo::Error> {
     let core_count: usize = match num_cpus::get() {
         0 => 1,
         n => n,
@@ -45,15 +45,15 @@ pub fn get_sub_workers_limit(boost_percentage: f32) -> usize {
         n => n,
     };
     if boost_percentage < 0.0 {
-        return sub_workers_limit;
+        return Ok(sub_workers_limit);
     }
     if boost_percentage > 60.0 {
-        return sub_workers_limit;
+        return Ok(sub_workers_limit);
     }
-    if get_cpu_usage() < boost_percentage {
-        sub_workers_limit * 2
+    if get_cpu_usage()? < boost_percentage {
+        Ok(sub_workers_limit * 2)
     } else {
-        sub_workers_limit
+        Ok(sub_workers_limit)
     }
 }
 
@@ -70,16 +70,16 @@ mod tests {
 
     #[test]
     fn test_get_sub_workers_limit() {
-        let sub_worker_limit_pm0p1 = get_sub_workers_limit(-0.1);
+        let sub_worker_limit_pm0p1 = get_sub_workers_limit(-0.1).unwrap();
         assert!(sub_worker_limit_pm0p1 > 0);
 
-        let sub_worker_limit_p0 = get_sub_workers_limit(0.0);
+        let sub_worker_limit_p0 = get_sub_workers_limit(0.0).unwrap();
         assert!(sub_worker_limit_p0 > 0);
 
-        let sub_worker_limit_p60 = get_sub_workers_limit(60.0);
+        let sub_worker_limit_p60 = get_sub_workers_limit(60.0).unwrap();
         assert!(sub_worker_limit_p60 > 0);
 
-        let sub_worker_limit_p60p1 = get_sub_workers_limit(60.1);
+        let sub_worker_limit_p60p1 = get_sub_workers_limit(60.1).unwrap();
         assert!(sub_worker_limit_p60p1 > 0);
 
         //boost_percentageが-0.1の場合と60.1の場合はsub_workers_limitが変わらないことを確認する。
