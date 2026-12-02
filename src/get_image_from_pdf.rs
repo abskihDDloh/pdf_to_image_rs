@@ -318,52 +318,112 @@ mod tests {
 
     use std::fs;
     use std::path::Path;
-
-    fn check_files_with_extension(directory: &str, extension: &str) -> bool {
-        let entries = fs::read_dir(directory).expect("Unable to read directory");
-        for entry in entries {
-            let entry = entry.expect("Unable to read directory entry");
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some(extension) {
-                return true;
-            }
-        }
-
-        false
-    }
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test_log::test]
-    ///正常なPDFファイルから画像を取得するテスト
-    /// 1.正常なPDFファイルを指定して画像を取得する。
-    /// 2.画像が取得できたか確認する。
-    /// 3.画像が取得できた場合は画像が入っているディレクトリを削除する。
-    /// 4.ディレクトリが削除されたか確認する。
-    /// (画像のファイル名が正しいかどうかについてはテストしない。)
+    /// テスト用ディレクトリ内の各PDFから画像を取得できることを確認する。
     fn test_get_images_valid_pdf() {
-        let dir_str: &str = "test_pdf/correct_pdf";
-        let file_name_str: &str = "aaa";
-        let pdf_extension: &str = "pdf";
-        let file_string: String = format!("{}/{}.{}", dir_str, file_name_str, pdf_extension);
-        let pdf_file_path = Path::new(file_string.as_str());
-        let result = get_images(pdf_file_path);
-        assert_eq!(result, 0);
-        let extension = "jpg";
-        let dest_dir_string: String = format!("{}/{}", dir_str, file_name_str);
-        let exists = check_files_with_extension(dest_dir_string.as_str(), extension);
-        assert!(exists);
-        //ディレクトリを削除する。
-        if exists {
-            let dest_cp = dest_dir_string.clone();
-            let res = fs::remove_dir_all(dest_dir_string);
-            if res.is_err() {
-                panic!(
-                    "COULD NOT REMOVE DIRECTORY. DIRECTORY: {} ERR: {}",
-                    dest_cp,
-                    res.err().unwrap()
-                );
-            }
-            assert!(res.is_ok());
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_pdf/correct_pdf");
+        let pdf_files: Vec<_> = fs::read_dir(&fixture_dir)
+            .expect("Unable to read PDF fixture directory")
+            .map(|entry| entry.expect("Unable to read PDF fixture entry").path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+            })
+            .collect();
+        assert!(
+            !pdf_files.is_empty(),
+            "No PDF fixtures in {}",
+            fixture_dir.display()
+        );
+        let expected_images = [("jpg_pdf.pdf", "jpg"), ("png_pdf_pdf-1.7.pdf", "png")];
+        for (name, _) in expected_images {
+            assert!(
+                pdf_files
+                    .iter()
+                    .any(|path| path.file_name() == Some(name.as_ref())),
+                "Missing PDF fixture: {}",
+                name
+            );
         }
+
+        let unique_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("System time is before UNIX epoch")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "pdf_to_image_rs_test_{}_{}",
+            std::process::id(),
+            unique_id
+        ));
+        fs::create_dir(&temp_dir).expect("Unable to create temporary test directory");
+
+        let mut failures = Vec::new();
+        for (index, fixture) in pdf_files.iter().enumerate() {
+            let case_dir = temp_dir.join(index.to_string());
+            fs::create_dir(&case_dir).expect("Unable to create temporary case directory");
+            let pdf_path = case_dir.join(fixture.file_name().expect("PDF has no file name"));
+            fs::copy(fixture, &pdf_path).expect("Unable to copy PDF fixture");
+
+            let result = get_images(&pdf_path);
+            if result != 0 {
+                failures.push(format!(
+                    "{}: extraction returned {}",
+                    fixture.display(),
+                    result
+                ));
+                continue;
+            }
+
+            let output_dir = pdf_path.with_extension("");
+            let output_files: Vec<_> = fs::read_dir(&output_dir)
+                .expect("Unable to read extraction output directory")
+                .map(|entry| {
+                    entry
+                        .expect("Unable to read extraction output entry")
+                        .path()
+                })
+                .filter(|path| path.is_file())
+                .collect();
+            let has_image = output_files.iter().any(|path| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        ["jpg", "jp2", "jbig2", "g4", "png"].contains(&extension)
+                    })
+                    && path
+                        .metadata()
+                        .expect("Unable to read image metadata")
+                        .len()
+                        > 0
+            });
+            if !has_image {
+                failures.push(format!("{}: no extracted image", fixture.display()));
+            }
+
+            if let Some((_, extension)) = expected_images
+                .iter()
+                .find(|(name, _)| fixture.file_name() == Some(name.as_ref()))
+            {
+                if output_files.len() != 1
+                    || output_files[0].extension() != Some(extension.as_ref())
+                {
+                    failures.push(format!(
+                        "{}: expected one .{} image, got {:?}",
+                        fixture.display(),
+                        extension,
+                        output_files
+                    ));
+                }
+            }
+        }
+
+        fs::remove_dir_all(&temp_dir).expect("Unable to remove temporary test directory");
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test_log::test]
