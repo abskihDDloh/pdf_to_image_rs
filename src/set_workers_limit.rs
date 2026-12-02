@@ -37,11 +37,9 @@ pub fn get_sub_workers_limit(boost_percentage: f32) -> usize {
         n => n,
     };
     let main_workers = get_main_workers_limit();
-    let sub_workers_limit: usize = if main_workers > 0 {
-        (core_count - main_workers) / main_workers
-    } else {
-        0
-    };
+    let sub_workers_limit: usize = (core_count - main_workers)
+        .checked_div(main_workers)
+        .unwrap_or(0);
     let sub_workers_limit: usize = match sub_workers_limit {
         0 => 1,
         n => n,

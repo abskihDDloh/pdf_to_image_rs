@@ -7,21 +7,19 @@ use chrono::{self, Utc};
 use log::{error, info, log_enabled, warn, Level};
 use pdf::any::AnySync;
 use pdf::backend::Backend;
-use pdf::enc::StreamFilter;
 use pdf::file::Cache;
 use pdf::file::File as PdfFile;
 use pdf::file::Log;
-use pdf::primitive::Name;
-use pdf::{error::PdfError, file::FileOptions, object::*};
+use pdf::{error::PdfError, file::FileOptions, object::PageRc};
+use pdf_extract::{page_images, ImageData};
 use regex::{Captures, Regex};
-use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use threadpool::ThreadPool;
+
+const PDF_STREAM_SIZE_LIMIT: usize = 10 * 1024 * 1024;
 
 ///PDFファイルから画像を取得する。
 /// # Arguments
@@ -77,17 +75,26 @@ pub fn get_images(pdf_file_path: &Path) -> u32 {
     };
 
     //PDFファイルを開く
-    let file = Arc::new(match FileOptions::cached().open(&pdf_path) {
-        Ok(file) => file,
-        Err(e) => {
-            error!(
-                "COULD NOT OPEN PDF FILE. FILE: {} ERR: {}",
-                pdf_path.display(),
-                e
-            );
-            return 22;
-        }
-    });
+    let parse_options = pdf::object::ParseOptions {
+        object_size_limit: PDF_STREAM_SIZE_LIMIT,
+        ..pdf::object::ParseOptions::strict()
+    };
+    let file = Arc::new(
+        match FileOptions::cached()
+            .parse_options(parse_options)
+            .open(&pdf_path)
+        {
+            Ok(file) => file,
+            Err(e) => {
+                error!(
+                    "COULD NOT OPEN PDF FILE. FILE: {} ERR: {}",
+                    pdf_path.display(),
+                    e
+                );
+                return 22;
+            }
+        },
+    );
 
     //let pool = ThreadPool::new(1);
     let pool = ThreadPool::new(get_sub_workers_limit(50.0));
@@ -199,38 +206,8 @@ where
     let mut return_value: u32 = 0;
     let re = Regex::new(r"\d+").unwrap();
     let my_thread_id: std::thread::ThreadId = thread::current().id();
-
-    let mut images: HashMap<Name, RcRef<XObject>> = HashMap::new();
-    let resources: &MaybeRef<Resources> = {
-        match page.resources() {
-            Ok(resources) => resources,
-            Err(e) => {
-                error!(
-                    "COULD NOT GET PAGE RESOURCES. DEST_PATH : {} PAGE: {} ERR: {}",
-                    dest_dir_path.display(),
-                    page_count,
-                    e
-                );
-                return Err(e);
-            }
-        }
-    };
     let resolver = file.resolver();
-
-    for (name, &r) in resources.xobjects.iter() {
-        let object = resolver.get(r).unwrap();
-        if matches!(*object, pdf::object::XObject::Image(_)) {
-            if log_enabled!(Level::Debug) {
-                log::info!(
-                    "XObject_Name: {} DEST_PATH : {} PAGE: {}",
-                    name,
-                    dest_dir_path.display(),
-                    page_count
-                );
-            }
-            images.insert(name.clone(), object.clone());
-        }
-    }
+    let images = page_images(&resolver, page, (page_count - 1) as u32)?;
     if log_enabled!(Level::Debug) {
         log::info!(
             "THIS PAGE IMAGES COUNT. PAGE : {} IMAGES: {}",
@@ -239,38 +216,15 @@ where
         );
     }
 
-    let mut image_count: i64 = 0;
-
-    for o in images.iter() {
-        image_count += 1;
-
-        let img = match **o.1 {
-            XObject::Image(ref im) => im,
-            _ => {
-                continue;
-            }
-        };
-        let (data, filter) = img.raw_image_data(&resolver)?;
-        let ext = match filter {
-            Some(StreamFilter::DCTDecode(_)) => "jpg",
-            Some(StreamFilter::JBIG2Decode(_)) => "jbig2",
-            Some(StreamFilter::JPXDecode) => "jp2k",
-            _ => {
-                if log_enabled!(Level::Warn) {
-                    let hex_dump: Vec<String> =
-                        data.iter().take(8).map(|b| format!("{:02x}", b)).collect();
-                    warn!(
-                    "UNSUPPORTED IMAGE FORMAT. TOP_8 : {} OBJECT_NAME: {} DEST_PATH : {} PAGE: {} IMAGE_COUNT : {}",
-                    hex_dump.join("_"),
-                    o.0,
-                    dest_dir_path.display(),
-                    page_count,
-                    image_count
-                );
-                }
-                return_value += 1;
-                continue;
-            }
+    for (index, image) in images.iter().enumerate() {
+        let image_count = index + 1;
+        let object_name = image
+            .name
+            .as_ref()
+            .map(|name| name.0.as_str())
+            .unwrap_or("inline");
+        let data = match &image.data {
+            ImageData::Encoded { bytes, .. } | ImageData::Samples(bytes) => Arc::clone(bytes),
         };
 
         //PDFファイル内の同じ画像はスキップする。
@@ -280,7 +234,7 @@ where
                 if log_enabled!(Level::Debug) {
                     info!(
                         "IMAGE FILE ALREADY EXISTS. OBJECT_NAME: {} DEST_PATH : {} PAGE: {} IMAGE_COUNT : {}",
-                        o.0,
+                        object_name,
                         dest_dir_path.display(),
                         page_count,
                         image_count
@@ -296,7 +250,7 @@ where
                 if log_enabled!(Level::Debug) {
                     info!(
                         "IMAGE FILE ALREADY EXISTS. OBJECT_NAME: {} DEST_PATH : {} PAGE: {} IMAGE_COUNT : {}",
-                        o.0,
+                        object_name,
                         dest_dir_path.display(),
                         page_count,
                         image_count
@@ -307,61 +261,46 @@ where
 
             //埋め込みオブジェクト名の数字を6桁に変換する。
             let converted_embbeded_object_name: std::borrow::Cow<str> =
-                re.replace_all(o.0, |caps: &Captures| {
+                re.replace_all(object_name, |caps: &Captures| {
                     let num: u32 = (caps[0]).parse().unwrap();
                     format!("{:06}", num)
                 });
 
-            let save_path_str = format!(
-                "{}/image_{}_{}_{:06}_{:06}_{:06}_{:06}.{}",
-                dest_dir_path.display(),
+            let save_path = dest_dir_path.join(format!(
+                "image_{}_{}_{:06}_{:06}_{:06}_{:06}.{}",
                 unixtime_val,
                 converted_embbeded_object_name,
                 image_count,
                 page_count,
                 get_thread_id_number(parent_thread_id),
                 get_thread_id_number(&my_thread_id),
-                ext
-            );
+                image.extension()
+            ));
 
-            //画像ファイルを作成する。
-            let mut output = match File::create(&save_path_str) {
-                Ok(file) => file,
-                Err(e) => {
-                    warn!(
-                    "COULD NOT CREATE IMAGE FILE. OBJECT_NAME: {} DEST_PATH : {} PAGE: {} IMAGE_COUNT : {} ERR: {}",
-                    o.0,save_path_str, page_count, image_count, e
-                );
-                    return_value += 1;
-                    continue;
-                }
-            };
-
-            //画像ファイルの書き込みを行う。
-            match output.write_all(&data) {
-                Ok(_) => {
-                    if log_enabled!(Level::Debug) {
-                        info!(
-                        "IMAGE FILE WRITTEN. OBJECT_NAME: {} DEST_PATH : {} PAGE: {} IMAGE_COUNT : {}",
-                        o.0,save_path_str, page_count, image_count
-                    );
-                    }
-                }
-                Err(e) => {
-                    warn!(
+            if let Err(e) = image.write_to(&resolver, &save_path) {
+                warn!(
                     "COULD NOT WRITE IMAGE FILE. OBJECT_NAME: {} DEST_PATH : {} PAGE: {} IMAGE_COUNT : {} ERR: {}",
-                    o.0,save_path_str, page_count, image_count, e
+                    object_name, save_path.display(), page_count, image_count, e
                 );
-                    return_value += 1;
-                    continue;
-                }
-            };
+                return_value += 1;
+                continue;
+            }
+            if log_enabled!(Level::Debug) {
+                info!(
+                    "IMAGE FILE WRITTEN. OBJECT_NAME: {} DEST_PATH : {} PAGE: {} IMAGE_COUNT : {}",
+                    object_name,
+                    save_path.display(),
+                    page_count,
+                    image_count
+                );
+            }
+
             //ファイルの書き込みに成功したらHashSetに画像データのハッシュを追加する。
             write_set.insert(data.clone());
             if log_enabled!(Level::Debug) {
                 info!(
                     "NEW HASH INSERTED. OBJECT_NAME: {} DEST_PATH: {} PAGE: {} IMAGE_COUNT : {} HASHSET_LENGTH: {}",
-                    o.0,
+                    object_name,
                     dest_dir_path.display(),
                     page_count,
                     image_count,
@@ -379,52 +318,112 @@ mod tests {
 
     use std::fs;
     use std::path::Path;
-
-    fn check_files_with_extension(directory: &str, extension: &str) -> bool {
-        let entries = fs::read_dir(directory).expect("Unable to read directory");
-        for entry in entries {
-            let entry = entry.expect("Unable to read directory entry");
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some(extension) {
-                return true;
-            }
-        }
-
-        false
-    }
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test_log::test]
-    ///正常なPDFファイルから画像を取得するテスト
-    /// 1.正常なPDFファイルを指定して画像を取得する。
-    /// 2.画像が取得できたか確認する。
-    /// 3.画像が取得できた場合は画像が入っているディレクトリを削除する。
-    /// 4.ディレクトリが削除されたか確認する。
-    /// (画像のファイル名が正しいかどうかについてはテストしない。)
+    /// テスト用ディレクトリ内の各PDFから画像を取得できることを確認する。
     fn test_get_images_valid_pdf() {
-        let dir_str: &str = "test_pdf/correct_pdf";
-        let file_name_str: &str = "aaa";
-        let pdf_extension: &str = "pdf";
-        let file_string: String = format!("{}/{}.{}", dir_str, file_name_str, pdf_extension);
-        let pdf_file_path = Path::new(file_string.as_str());
-        let result = get_images(pdf_file_path);
-        assert_eq!(result, 0);
-        let extension = "jpg";
-        let dest_dir_string: String = format!("{}/{}", dir_str, file_name_str);
-        let exists = check_files_with_extension(dest_dir_string.as_str(), extension);
-        assert!(exists);
-        //ディレクトリを削除する。
-        if exists {
-            let dest_cp = dest_dir_string.clone();
-            let res = fs::remove_dir_all(dest_dir_string);
-            if res.is_err() {
-                panic!(
-                    "COULD NOT REMOVE DIRECTORY. DIRECTORY: {} ERR: {}",
-                    dest_cp,
-                    res.err().unwrap()
-                );
-            }
-            assert!(res.is_ok());
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_pdf/correct_pdf");
+        let pdf_files: Vec<_> = fs::read_dir(&fixture_dir)
+            .expect("Unable to read PDF fixture directory")
+            .map(|entry| entry.expect("Unable to read PDF fixture entry").path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+            })
+            .collect();
+        assert!(
+            !pdf_files.is_empty(),
+            "No PDF fixtures in {}",
+            fixture_dir.display()
+        );
+        let expected_images = [("jpg_pdf.pdf", "jpg"), ("png_pdf_pdf-1.7.pdf", "png")];
+        for (name, _) in expected_images {
+            assert!(
+                pdf_files
+                    .iter()
+                    .any(|path| path.file_name() == Some(name.as_ref())),
+                "Missing PDF fixture: {}",
+                name
+            );
         }
+
+        let unique_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("System time is before UNIX epoch")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "pdf_to_image_rs_test_{}_{}",
+            std::process::id(),
+            unique_id
+        ));
+        fs::create_dir(&temp_dir).expect("Unable to create temporary test directory");
+
+        let mut failures = Vec::new();
+        for (index, fixture) in pdf_files.iter().enumerate() {
+            let case_dir = temp_dir.join(index.to_string());
+            fs::create_dir(&case_dir).expect("Unable to create temporary case directory");
+            let pdf_path = case_dir.join(fixture.file_name().expect("PDF has no file name"));
+            fs::copy(fixture, &pdf_path).expect("Unable to copy PDF fixture");
+
+            let result = get_images(&pdf_path);
+            if result != 0 {
+                failures.push(format!(
+                    "{}: extraction returned {}",
+                    fixture.display(),
+                    result
+                ));
+                continue;
+            }
+
+            let output_dir = pdf_path.with_extension("");
+            let output_files: Vec<_> = fs::read_dir(&output_dir)
+                .expect("Unable to read extraction output directory")
+                .map(|entry| {
+                    entry
+                        .expect("Unable to read extraction output entry")
+                        .path()
+                })
+                .filter(|path| path.is_file())
+                .collect();
+            let has_image = output_files.iter().any(|path| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        ["jpg", "jp2", "jbig2", "g4", "png"].contains(&extension)
+                    })
+                    && path
+                        .metadata()
+                        .expect("Unable to read image metadata")
+                        .len()
+                        > 0
+            });
+            if !has_image {
+                failures.push(format!("{}: no extracted image", fixture.display()));
+            }
+
+            if let Some((_, extension)) = expected_images
+                .iter()
+                .find(|(name, _)| fixture.file_name() == Some(name.as_ref()))
+            {
+                if output_files.len() != 1
+                    || output_files[0].extension() != Some(extension.as_ref())
+                {
+                    failures.push(format!(
+                        "{}: expected one .{} image, got {:?}",
+                        fixture.display(),
+                        extension,
+                        output_files
+                    ));
+                }
+            }
+        }
+
+        fs::remove_dir_all(&temp_dir).expect("Unable to remove temporary test directory");
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test_log::test]

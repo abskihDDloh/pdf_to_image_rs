@@ -9,3 +9,7 @@ cargo build --release
 ```
 pdf_to_image_rs --pdfdir `pwd`
 ```
+
+テストは `cargo test` で実行する。`test_pdf/correct_pdf` 内の各PDFには、
+抽出可能な画像を1つ以上含めること。テスト時の画像は一時ディレクトリに出力する。
+`jpg_pdf.pdf` はJPG画像1件、`png_pdf_pdf-1.7.pdf` はPNG画像1件の抽出を確認する。
